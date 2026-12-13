@@ -14,8 +14,7 @@
   "scripts": {
     "dev": "bun run --hot src/index.ts",
     "build": "tsup src/app.ts src/index.ts --format esm --out-dir dist --target node18 && tsc --project tsconfig.json --emitDeclarationOnly --noEmit false --declaration --outDir dist",
-    "build:bun": "bun build src/index.ts --outdir dist --target bun",
-    "postinstall": "bun run --cwd ../database db:generate"
+    "build:bun": "bun build src/index.ts --outdir dist --target bun"
   },
   "devDependencies": {
     "tsup": "^8.5.1"
