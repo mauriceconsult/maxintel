@@ -68,6 +68,7 @@ export function useChat(sessionId: string, initialMessages: Message[]) {
         return {
           body: {
             id: sessionId,
+            messageId: message.id,
             messages: requestMessages,
             mode: metadata?.mode,
             model: metadata?.model,

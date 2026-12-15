@@ -1,15 +1,180 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { generateText } from "ai";
-import { isSupportedChatModel, resolveChatModel } from "../lib/models";
+import { generateText, streamText } from "ai";
+import {
+  isSupportedChatModel,
+  resolveChatModel,
+  type ResolvedModel,
+} from "../lib/models";
 import { billingMiddleware, buildUpgradeResponse } from "../middleware/billing";
 import type { PlatformVariables } from "../types/context";
-import type { SupportedChatModelId } from "@maxintel/shared";
+import {
+  SUPPORTED_CHAT_MODELS,
+  type SupportedChatModelId,
+} from "@maxintel/shared";
 import { checkCreditsForClientId, deductCredits } from "../lib/credits";
+import { authenticateClerkSessionRequest } from "../lib/auth";
+import {
+  ManagerApiError,
+  ManagerUnavailableError,
+  type CreditReservation,
+} from "../lib/manager";
+import {
+  estimateChatCredits,
+  finalizeChatCredits,
+  reserveChatCredits,
+  resolveChatBillingAccount,
+} from "../lib/manager-chat-billing";
+import { checkChatRateLimit } from "../lib/chat-rate-limit";
+import { prepareStreamWithFailover } from "../lib/stream-failover";
+import { MODEL_CREDIT_COST } from "../lib/pricing";
 
 const PLATFORM_DEFAULT_MODEL = "gemini-2.5-flash-lite";
 const DEFAULT_TOKENS = 2_048;
 const GENERATE_TIMEOUT_MS = 60_000;
+const CHAT_MAX_TOKENS = 4_096;
+const CHAT_MAX_HISTORY = 40;
+const CHAT_MAX_INPUT_CHARS = 100_000;
+const CHAT_STREAM_TIMEOUT_MS = 540_000;
+const encoder = new TextEncoder();
+
+const platformChatSchema = z
+  .object({
+    conversationId: z.string().min(1).max(200),
+    messageId: z.string().min(1).max(200),
+    messages: z
+      .array(
+        z.object({
+          role: z.enum(["user", "assistant"]),
+          content: z.string().max(20_000),
+        }),
+      )
+      .min(1)
+      .max(CHAT_MAX_HISTORY),
+    model: z
+      .string()
+      .refine(isSupportedChatModel, "Unsupported model")
+      .optional(),
+    maxOutputTokens: z
+      .number()
+      .int()
+      .positive()
+      .max(CHAT_MAX_TOKENS)
+      .optional(),
+  })
+  .superRefine((body, context) => {
+    const totalCharacters = body.messages.reduce(
+      (total, message) => total + message.content.length,
+      0,
+    );
+    if (totalCharacters > CHAT_MAX_INPUT_CHARS) {
+      context.addIssue({
+        code: "custom",
+        message: "Chat history is too large",
+        path: ["messages"],
+      });
+    }
+    if (body.messages.at(-1)?.role !== "user") {
+      context.addIssue({
+        code: "custom",
+        message: "The final message must be from the user",
+        path: ["messages"],
+      });
+    }
+  });
+
+function getDefaultModel(): SupportedChatModelId {
+  const configured = process.env.PLATFORM_DEFAULT_MODEL;
+  return configured && isSupportedChatModel(configured)
+    ? configured
+    : PLATFORM_DEFAULT_MODEL;
+}
+
+function getFailoverModels(modelId: SupportedChatModelId): ResolvedModel[] {
+  const selected = resolveChatModel(modelId);
+  const seenProviders = new Set([selected.provider]);
+  const alternatives: ResolvedModel[] = [selected];
+
+  for (const model of SUPPORTED_CHAT_MODELS) {
+    if (seenProviders.has(model.provider)) continue;
+    seenProviders.add(model.provider);
+    alternatives.push(resolveChatModel(model.id));
+  }
+
+  return alternatives;
+}
+
+function sseEvent(event: string, value: unknown): Uint8Array {
+  return encoder.encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`);
+}
+
+export function managerErrorResponse(error: unknown) {
+  if (
+    error instanceof ManagerApiError &&
+    error.code === "INSUFFICIENT_CREDIT"
+  ) {
+    return Response.json(
+      {
+        error: "Insufficient credits",
+        code: "insufficient_credit",
+        reason: "insufficient_credit",
+      },
+      { status: 402 },
+    );
+  }
+  if (error instanceof ManagerUnavailableError) {
+    return Response.json(
+      { error: "Billing service is unavailable", code: "manager_unavailable" },
+      { status: 503 },
+    );
+  }
+  if (error instanceof ManagerApiError && error.status === 409) {
+    return Response.json(
+      { error: error.message, code: error.code ?? "reservation_conflict" },
+      { status: 409 },
+    );
+  }
+  console.error("[platform/chat] Manager reservation failed", error);
+  return Response.json(
+    { error: "Billing service is unavailable", code: "manager_unavailable" },
+    { status: 503 },
+  );
+}
+
+async function prepareStream(input: {
+  models: ResolvedModel[];
+  messages: { role: "user" | "assistant"; content: string }[];
+  maxOutputTokens: number;
+  signal: AbortSignal;
+}) {
+  const prepared = await prepareStreamWithFailover(
+    input.models,
+    (resolved) => {
+      const result = streamText({
+        model: resolved.model,
+        messages: input.messages,
+        maxOutputTokens: input.maxOutputTokens,
+        providerOptions: resolved.providerOptions,
+        abortSignal: input.signal,
+      });
+      return { stream: result.textStream, value: result };
+    },
+    input.signal,
+    (resolved, error) =>
+      console.warn("[platform/chat] Provider failed before first token", {
+        provider: resolved.provider,
+        model: resolved.modelId,
+        error,
+      }),
+  );
+
+  return {
+    resolved: prepared.candidate,
+    result: prepared.value,
+    iterator: prepared.iterator,
+    firstText: prepared.firstText,
+  };
+}
 
 const generateSchema = z.object({
   prompt: z.string().min(1),
@@ -24,12 +189,249 @@ const generateSchema = z.object({
 });
 
 const app = new Hono<PlatformVariables>()
+  .use("/generate", billingMiddleware)
+  .use("/health", billingMiddleware)
+  .post("/chat", async (c) => {
+    let clerkUserId: string | null = null;
+    try {
+      clerkUserId =
+        (await authenticateClerkSessionRequest(c.req.raw))?.userId ?? null;
+    } catch {
+      return c.json(
+        { error: "Authentication required", code: "signed_out" },
+        401,
+      );
+    }
+    if (!clerkUserId) {
+      return c.json(
+        { error: "Authentication required", code: "signed_out" },
+        401,
+      );
+    }
 
-  // billingMiddleware runs on every route in this router:
-  // ✓ Resolves client from API key
-  // ✓ Rejects if inactive or zero balance (with upgrade nudge)
-  // ✓ Attaches client to context
-  .use("*", billingMiddleware)
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+    const parsed = platformChatSchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "Invalid request body",
+          details: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        },
+        400,
+      );
+    }
+
+    const billing = await resolveChatBillingAccount(clerkUserId);
+    if (!billing.ok) return c.json(billing.body, billing.status);
+
+    const rateLimit = checkChatRateLimit(clerkUserId);
+    if (!rateLimit.allowed) {
+      c.header("Retry-After", String(rateLimit.retryAfterSeconds));
+      return c.json(
+        { error: "Too many chat requests", code: "rate_limited" },
+        429,
+      );
+    }
+
+    const body = parsed.data;
+    const modelId = (body.model ?? getDefaultModel()) as SupportedChatModelId;
+    const maxOutputTokens = body.maxOutputTokens ?? DEFAULT_TOKENS;
+    const models = getFailoverModels(modelId);
+    const totalCharacters = body.messages.reduce(
+      (total, message) => total + message.content.length,
+      0,
+    );
+    const estimatedInputTokens = Math.ceil(totalCharacters / 3);
+    const maxModelCost = Math.max(
+      ...models.map((model) => MODEL_CREDIT_COST[model.modelId]),
+    );
+    const estimatedCredits = Math.max(
+      1,
+      Math.ceil((estimatedInputTokens + maxOutputTokens) / 1_000) *
+        maxModelCost,
+    );
+
+    if (billing.balance < estimatedCredits) {
+      return c.json(
+        {
+          error: "Insufficient credits",
+          code: "insufficient_credit",
+          reason: "insufficient_credit",
+          balance: billing.balance,
+          required: estimatedCredits,
+        },
+        402,
+      );
+    }
+
+    let reservation: CreditReservation;
+    try {
+      reservation = await reserveChatCredits({
+        managerUserId: billing.userId,
+        conversationId: body.conversationId,
+        messageId: body.messageId,
+        amount: estimatedCredits,
+      });
+    } catch (error) {
+      return managerErrorResponse(error);
+    }
+
+    const streamController = new AbortController();
+    let clientDisconnected = false;
+    const abortFromRequest = () => {
+      clientDisconnected = true;
+      streamController.abort(c.req.raw.signal.reason);
+    };
+    if (c.req.raw.signal.aborted) abortFromRequest();
+    else
+      c.req.raw.signal.addEventListener("abort", abortFromRequest, {
+        once: true,
+      });
+    const timeout = setTimeout(
+      () => streamController.abort(new Error("Chat stream timed out")),
+      CHAT_STREAM_TIMEOUT_MS,
+    );
+
+    let active: Awaited<ReturnType<typeof prepareStream>>;
+    try {
+      active = await prepareStream({
+        models,
+        messages: body.messages,
+        maxOutputTokens,
+        signal: streamController.signal,
+      });
+    } catch (error) {
+      clearTimeout(timeout);
+      c.req.raw.signal.removeEventListener("abort", abortFromRequest);
+      await finalizeChatCredits({
+        managerUserId: billing.userId,
+        reservationId: reservation.reservationId,
+        conversationId: body.conversationId,
+        messageId: body.messageId,
+        modelId,
+        inputTokens: 0,
+        outputTokens: 0,
+        metadata: { outcome: "provider_failure" },
+      });
+      console.error(
+        "[platform/chat] All providers failed before first token",
+        error,
+      );
+      return c.json(
+        { error: "All chat providers failed", code: "provider_error" },
+        502,
+      );
+    }
+
+    let outputText = active.firstText;
+
+    let finalizePromise: Promise<void> | null = null;
+    const finalize = () => {
+      if (finalizePromise) return finalizePromise;
+      finalizePromise = (async () => {
+        clearTimeout(timeout);
+        c.req.raw.signal.removeEventListener("abort", abortFromRequest);
+        let usage: Awaited<typeof active.result.totalUsage> | null = null;
+        try {
+          usage = await active.result.totalUsage;
+        } catch {
+          usage = null;
+        }
+        await finalizeChatCredits({
+          managerUserId: billing.userId,
+          reservationId: reservation.reservationId,
+          conversationId: body.conversationId,
+          messageId: body.messageId,
+          modelId: active.resolved.modelId,
+          inputTokens: usage?.inputTokens ?? estimatedInputTokens,
+          outputTokens: Math.max(
+            usage?.outputTokens ?? 0,
+            outputText.length > 0
+              ? Math.max(1, Math.ceil(outputText.length / 3))
+              : 0,
+          ),
+          metadata: {
+            model: active.resolved.modelId,
+            provider: active.resolved.provider,
+            outcome: streamController.signal.aborted ? "aborted" : "finished",
+          },
+        });
+      })();
+      return finalizePromise;
+    };
+
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            controller.enqueue(
+              sseEvent("start", {
+                conversationId: body.conversationId,
+                messageId: body.messageId,
+                model: active.resolved.modelId,
+                provider: active.resolved.provider,
+              }),
+            );
+            controller.enqueue(sseEvent("token", { delta: active.firstText }));
+
+            for (;;) {
+              const next = await active.iterator.next();
+              if (next.done) break;
+              if (!next.value) continue;
+              outputText += next.value;
+              controller.enqueue(sseEvent("token", { delta: next.value }));
+            }
+
+            await finalize();
+            controller.enqueue(
+              sseEvent("done", {
+                model: active.resolved.modelId,
+                provider: active.resolved.provider,
+              }),
+            );
+            controller.close();
+          } catch (error) {
+            await finalize();
+            if (!clientDisconnected) {
+              console.error(
+                "[platform/chat] Stream failed after first token",
+                error,
+              );
+              try {
+                controller.enqueue(
+                  sseEvent("error", { error: "Chat stream failed" }),
+                );
+                controller.close();
+              } catch {
+                // The client may have closed the stream while the provider failed.
+              }
+            }
+          }
+        },
+        async cancel() {
+          clientDisconnected = true;
+          streamController.abort(new Error("Client disconnected"));
+          await finalize();
+        },
+      }),
+      {
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+        },
+      },
+    );
+  })
 
   .post("/generate", async (c) => {
     // Client is already resolved and zero-balance checked by middleware
@@ -102,13 +504,13 @@ const app = new Hono<PlatformVariables>()
         model: resolved.model,
         system: system ?? "You are a helpful assistant.",
         messages: [{ role: "user", content: prompt }],
-        maxOutputTokens: maxTokens, 
+        maxOutputTokens: maxTokens,
         abortSignal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
       });
 
       const durationMs = Date.now() - startMs;
-      const promptTokens = result.usage.inputTokens ?? 0; 
-      const completionTokens = result.usage.outputTokens ?? 0; 
+      const promptTokens = result.usage.inputTokens ?? 0;
+      const completionTokens = result.usage.outputTokens ?? 0;
 
       const { creditsUsed, balanceAfter } = await deductCredits({
         clientId: client.id,
@@ -156,7 +558,8 @@ const app = new Hono<PlatformVariables>()
       service: "maxintel-platform",
       client: client.name,
       creditBalance: client.creditBalance,
-      defaultModel: process.env.PLATFORM_DEFAULT_MODEL ?? PLATFORM_DEFAULT_MODEL,
+      defaultModel:
+        process.env.PLATFORM_DEFAULT_MODEL ?? PLATFORM_DEFAULT_MODEL,
     });
   });
 

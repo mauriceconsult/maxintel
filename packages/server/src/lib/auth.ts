@@ -28,3 +28,17 @@ export async function authenticateOAuthRequest(request: Request) {
   }
   return { userId: auth.userId };
 }
+
+export async function authenticateClerkSessionRequest(request: Request) {
+  const requestState = await clerkClient.authenticateRequest(request, {
+    acceptsToken: "session_token",
+  });
+  if (!requestState.isAuthenticated) {
+    return null;
+  }
+  const auth = requestState.toAuth();
+  if (auth.tokenType !== "session_token" || !auth.userId) {
+    return null;
+  }
+  return { userId: auth.userId };
+}

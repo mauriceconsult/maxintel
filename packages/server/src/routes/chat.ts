@@ -21,13 +21,20 @@ import {
 } from "@maxintel/shared";
 
 import { buildSystemPrompt } from "../system-prompt";
-import {
-  assertSufficientCredits,
-  recordChatUsage,
-} from "../billing/chat-billing";
-
 import { isSupportedChatModel, resolveChatModel } from "../lib/models";
 import type { AuthenticatedEnv } from "../middleware/require-auth";
+import {
+  estimateChatCredits,
+  finalizeChatCredits,
+  reserveChatCredits,
+  resolveChatBillingAccount,
+} from "../lib/manager-chat-billing";
+import { ManagerApiError, ManagerUnavailableError } from "../lib/manager";
+import { checkChatRateLimit } from "../lib/chat-rate-limit";
+
+const MAX_CHAT_HISTORY = 40;
+const MAX_CHAT_INPUT_CHARS = 100_000;
+const CHAT_OUTPUT_TOKENS = 2_048;
 
 type ChatMessageMetaData = {
   mode?: ModeType;
@@ -56,7 +63,10 @@ const submitSchema = z.object({
         );
       }),
     )
-    .min(1),
+    .min(1)
+    .max(MAX_CHAT_HISTORY),
+
+  messageId: z.string().min(1).max(200).optional(),
 
   mode: modeSchema,
 
@@ -95,7 +105,7 @@ const app = new Hono<AuthenticatedEnv>().post(
   submitValidator,
   async (c) => {
     const userId = c.get("userId");
-    const { id, messages, mode, model } = c.req.valid("json");
+    const { id, messages, mode, model, messageId } = c.req.valid("json");
 
     // ── Session ownership ────────────────────────────────────────────────────
 
@@ -114,20 +124,6 @@ const app = new Hono<AuthenticatedEnv>().post(
 
     const resolvedModel = resolveChatModel(model);
 
-    // ── Billing pre-check ────────────────────────────────────────────────────
-    //
-    // This also creates the user's ApiClient automatically if this is their
-    // first generation request.
-
-    const billing = await assertSufficientCredits({
-      userId,
-      modelId: resolvedModel.modelId,
-    });
-
-    if (!billing.ok) {
-      return c.json(billing.body, billing.status);
-    }
-
     // ── Prepare messages ─────────────────────────────────────────────────────
 
     const startTime = Date.now();
@@ -138,7 +134,7 @@ const app = new Hono<AuthenticatedEnv>().post(
       ? (session.messages as unknown as MaxintelUIMessage[])
       : [];
 
-    const mergedMessages = [...previousMessages];
+    const mergedMessages = [...previousMessages.slice(-(MAX_CHAT_HISTORY - 2))];
 
     for (const message of messages) {
       const incomingMessage = {
@@ -162,11 +158,92 @@ const app = new Hono<AuthenticatedEnv>().post(
     }
 
     const nextMessages = await validateUIMessages<MaxintelUIMessage>({
-      messages: mergedMessages,
+      messages: mergedMessages.slice(-MAX_CHAT_HISTORY),
       tools,
     });
 
     const modelMessages = await convertToModelMessages(nextMessages, { tools });
+
+    const serializedInputLength = JSON.stringify(modelMessages).length;
+    if (serializedInputLength > MAX_CHAT_INPUT_CHARS) {
+      return c.json({ error: "Chat history is too large" }, 413);
+    }
+    const estimatedInputTokens = Math.ceil(serializedInputLength / 3);
+
+    const billing = await resolveChatBillingAccount(userId);
+    if (!billing.ok) return c.json(billing.body, billing.status);
+
+    const rateLimit = checkChatRateLimit(userId);
+    if (!rateLimit.allowed) {
+      c.header("Retry-After", String(rateLimit.retryAfterSeconds));
+      return c.json(
+        { error: "Too many chat requests", code: "rate_limited" },
+        429,
+      );
+    }
+
+    const requestMessageId =
+      messageId ??
+      messages.findLast((message) => message.role === "user")?.id ??
+      messages.at(-1)!.id;
+    const estimatedCredits = estimateChatCredits(
+      estimatedInputTokens + CHAT_OUTPUT_TOKENS,
+      resolvedModel.modelId,
+    );
+
+    if (billing.balance < estimatedCredits) {
+      return c.json(
+        {
+          error: "Insufficient credits",
+          code: "insufficient_credit",
+          reason: "insufficient_credit",
+          balance: billing.balance,
+          required: estimatedCredits,
+        },
+        402,
+      );
+    }
+
+    let reservation;
+    try {
+      reservation = await reserveChatCredits({
+        managerUserId: billing.userId,
+        conversationId: id,
+        messageId: requestMessageId,
+        amount: estimatedCredits,
+      });
+    } catch (error) {
+      if (
+        error instanceof ManagerApiError &&
+        error.code === "INSUFFICIENT_CREDIT"
+      ) {
+        return c.json(
+          {
+            error: "Insufficient credits",
+            code: "insufficient_credit",
+            reason: "insufficient_credit",
+          },
+          402,
+        );
+      }
+      if (error instanceof ManagerUnavailableError) {
+        return c.json(
+          {
+            error: "Billing service is unavailable",
+            code: "manager_unavailable",
+          },
+          503,
+        );
+      }
+      console.error("[chat] Manager reservation failed", error);
+      return c.json(
+        {
+          error: "Billing service is unavailable",
+          code: "manager_unavailable",
+        },
+        503,
+      );
+    }
 
     // ── Generate ─────────────────────────────────────────────────────────────
 
@@ -178,6 +255,7 @@ const app = new Hono<AuthenticatedEnv>().post(
       messages: modelMessages,
       tools,
       providerOptions: resolvedModel.providerOptions,
+      maxOutputTokens: CHAT_OUTPUT_TOKENS,
 
       onFinish(event) {
         completedUsage = event.totalUsage;
@@ -210,15 +288,34 @@ const app = new Hono<AuthenticatedEnv>().post(
       },
 
       async onFinish(event) {
-        // Do not bill aborted generations.
-        if (event.isAborted) {
-          return;
-        }
+        const responseText = event.responseMessage.parts.reduce(
+          (text, part) => (part.type === "text" ? text + part.text : text),
+          "",
+        );
+        const promptTokens =
+          completedUsage?.inputTokens ?? estimatedInputTokens;
+        const completionTokens = Math.max(
+          completedUsage?.outputTokens ?? 0,
+          responseText ? Math.max(1, Math.ceil(responseText.length / 3)) : 0,
+        );
 
-        // Do not persist/bill an incomplete tool interaction.
-        if (hasPendingToolCalls(event.responseMessage)) {
-          return;
-        }
+        await finalizeChatCredits({
+          managerUserId: billing.userId,
+          reservationId: reservation.reservationId,
+          conversationId: id,
+          messageId: requestMessageId,
+          modelId: resolvedModel.modelId,
+          inputTokens: promptTokens,
+          outputTokens: completionTokens,
+          metadata: {
+            model: resolvedModel.modelId,
+            provider: resolvedModel.provider,
+            outcome: event.isAborted ? "aborted" : "finished",
+          },
+        });
+
+        if (event.isAborted) return;
+        if (hasPendingToolCalls(event.responseMessage)) return;
 
         // ── Persist conversation ────────────────────────────────────────────
 
@@ -231,50 +328,6 @@ const app = new Hono<AuthenticatedEnv>().post(
             messages: event.messages as unknown as Prisma.InputJsonValue,
           },
         });
-
-        // Nothing to bill if the provider returned no usage.
-        if (!completedUsage) {
-          return;
-        }
-
-        // ── Record exact usage ──────────────────────────────────────────────
-
-        try {
-          /*
-           * AI SDK 7 LanguageModelUsage uses inputTokens/outputTokens.
-           *
-           * Our billing layer deliberately uses the provider-neutral names
-           * promptTokens/completionTokens, so translate here.
-           */
-          const promptTokens = completedUsage.inputTokens ?? 0;
-
-          const completionTokens = completedUsage.outputTokens ?? 0;
-
-          await recordChatUsage({
-            userId,
-            clientId: billing.clientId,
-            requestId: event.responseMessage.id,
-            model: resolvedModel.modelId,
-            promptTokens,
-            completionTokens,
-            durationMs: Date.now() - startTime,
-            generationType: "chat",
-          });
-        } catch (error) {
-          /*
-           * Generation already succeeded. Do not replace the successful
-           * streamed response with a billing error. Log the failure so it
-           * can be investigated/reconciled.
-           */
-          console.error("[chat] Failed to record usage", {
-            error,
-            userId,
-            clientId: billing.clientId,
-            sessionId: id,
-            messageId: event.responseMessage.id,
-            model: resolvedModel.modelId,
-          });
-        }
       },
 
       onError(error) {
