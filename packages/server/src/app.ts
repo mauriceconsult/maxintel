@@ -1,3 +1,4 @@
+import "./instrument";
 import { Hono } from "hono";
 import { logger } from "hono/logger";
 import { HTTPException } from "hono/http-exception";
