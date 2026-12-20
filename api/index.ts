@@ -25,29 +25,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         : req.body === undefined
           ? undefined
           : JSON.stringify(req.body);
-  const response = await app.fetch(
-    new Request(requestUrl.toString(), {
-      method: req.method,
-      headers: requestHeaders,
-      body,
-    }),
-  );
+  const abortController = new AbortController();
+  const abortOnClose = () => {
+    if (!res.writableFinished) {
+      abortController.abort(new Error("Client disconnected"));
+    }
+  };
+  res.once("close", abortOnClose);
+  if (res.destroyed) abortOnClose();
 
-  res.statusCode = response.status;
-  response.headers.forEach((value: string, name: string) =>
-    res.setHeader(name, value),
-  );
+  try {
+    const response = await app.fetch(
+      new Request(requestUrl.toString(), {
+        method: req.method,
+        headers: requestHeaders,
+        body,
+        signal: abortController.signal,
+      }),
+    );
 
-  if (!response.body) {
+    res.statusCode = response.status;
+    response.headers.forEach((value: string, name: string) =>
+      res.setHeader(name, value),
+    );
+
+    if (!response.body) {
+      res.end();
+      return;
+    }
+
+    const reader = response.body.getReader();
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      res.write(Buffer.from(chunk.value));
+    }
     res.end();
-    return;
+  } finally {
+    res.removeListener("close", abortOnClose);
   }
-
-  const reader = response.body.getReader();
-  for (;;) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    res.write(Buffer.from(chunk.value));
-  }
-  res.end();
 }
