@@ -92,6 +92,49 @@ export function resolveManagerIdentity(
   });
 }
 
+export async function resolveManagerUserIdentity(
+  userId: string,
+): Promise<ManagerIdentity> {
+  const baseUrl = process.env.MANAGER_URL?.trim().replace(/\/+$/, "");
+  const secret = process.env.MANAGER_INTERNAL_SECRET;
+  if (!baseUrl || !secret) {
+    throw new ManagerUnavailableError("Manager configuration is missing");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(
+      baseUrl + "/api/apps/maxintel/users/" + encodeURIComponent(userId) + "/identity",
+      { method: "GET", headers: { "x-api-key": secret } },
+    );
+  } catch {
+    throw new ManagerUnavailableError();
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new ManagerUnavailableError("Manager returned an invalid response");
+  }
+  if (response.status === 404 && typeof payload === "object" && payload !== null &&
+      "code" in payload && payload.code === "USER_NOT_FOUND") {
+    throw new ManagerApiError("User not found", 404, "USER_NOT_FOUND");
+  }
+  if (response.status !== 200 || typeof payload !== "object" || payload === null ||
+      !("userId" in payload) || payload.userId !== userId ||
+      !("subscriptionActive" in payload) || typeof payload.subscriptionActive !== "boolean" ||
+      !("balance" in payload) || typeof payload.balance !== "number" ||
+      !Number.isFinite(payload.balance)) {
+    throw new ManagerUnavailableError("Manager returned an invalid response");
+  }
+  return {
+    userId,
+    subscriptionActive: payload.subscriptionActive,
+    balance: payload.balance,
+  };
+}
+
 export function reserveManagerCredits(
   userId: string,
   input: { idempotencyKey: string; amount: number; expiresInSeconds: number },

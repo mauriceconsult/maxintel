@@ -4,6 +4,7 @@ import {
   releaseManagerCredits,
   reserveManagerCredits,
   resolveManagerIdentity,
+  resolveManagerUserIdentity,
   settleManagerCredits,
 } from "./manager";
 
@@ -18,6 +19,80 @@ afterEach(() => {
   if (originalManagerSecret === undefined)
     delete process.env.MANAGER_INTERNAL_SECRET;
   else process.env.MANAGER_INTERNAL_SECRET = originalManagerSecret;
+});
+
+describe("Manager user identity lookup", () => {
+  const userId = "a4c4131e-b0c1-4f90-bd7f-4f642a0ed0f0";
+  const identity = { userId, subscriptionActive: true, balance: 120 };
+
+  function configure() {
+    process.env.MANAGER_URL = "https://manager.example/";
+    process.env.MANAGER_INTERNAL_SECRET = "test-secret";
+  }
+
+  it("GETs the exact user identity with the internal key and no body", async () => {
+    configure();
+    let request: { url: string; init?: RequestInit } | undefined;
+    globalThis.fetch = (async (input, init) => {
+      request = { url: String(input), init };
+      return Response.json(identity);
+    }) as typeof fetch;
+    expect(await resolveManagerUserIdentity(userId)).toEqual(identity);
+    expect(request).toEqual({
+      url: "https://manager.example/api/apps/maxintel/users/" + userId + "/identity",
+      init: { method: "GET", headers: { "x-api-key": "test-secret" } },
+    });
+  });
+
+  it("returns inactive subscriptions without treating them as missing", async () => {
+    configure();
+    globalThis.fetch = (async () => Response.json({
+      ...identity, subscriptionActive: false, balance: 0,
+    })) as unknown as typeof fetch;
+    expect(await resolveManagerUserIdentity(userId)).toEqual({
+      ...identity, subscriptionActive: false, balance: 0,
+    });
+  });
+
+  it("distinguishes only the explicit USER_NOT_FOUND response", async () => {
+    configure();
+    globalThis.fetch = (async () => Response.json(
+      { error: "User not found", code: "USER_NOT_FOUND" }, { status: 404 },
+    )) as unknown as typeof fetch;
+    await expect(resolveManagerUserIdentity(userId)).rejects.toMatchObject({
+      status: 404, code: "USER_NOT_FOUND",
+    });
+  });
+
+  it("fails closed for other errors and malformed identity responses", async () => {
+    configure();
+    const responses = [
+      () => Response.json({ error: "Not found" }, { status: 404 }),
+      () => Response.json({ code: "OTHER" }, { status: 404 }),
+      () => Response.json({ error: "Unauthorized" }, { status: 401 }),
+      () => Response.json({ error: "Unavailable" }, { status: 503 }),
+      () => new Response("not json", { status: 200 }),
+      () => Response.json(null),
+      () => Response.json({ ...identity, userId: "another-user" }),
+      () => Response.json({ ...identity, subscriptionActive: "true" }),
+      () => Response.json({ ...identity, balance: "120" }),
+      () => Response.json({ userId, subscriptionActive: true }),
+    ];
+    for (const response of responses) {
+      globalThis.fetch = (async () => response()) as unknown as typeof fetch;
+      await expect(resolveManagerUserIdentity(userId)).rejects.toBeInstanceOf(
+        ManagerUnavailableError,
+      );
+    }
+    globalThis.fetch = (async () => { throw new Error("network error"); }) as unknown as typeof fetch;
+    await expect(resolveManagerUserIdentity(userId)).rejects.toBeInstanceOf(
+      ManagerUnavailableError,
+    );
+    delete process.env.MANAGER_INTERNAL_SECRET;
+    await expect(resolveManagerUserIdentity(userId)).rejects.toBeInstanceOf(
+      ManagerUnavailableError,
+    );
+  });
 });
 
 describe("Manager client", () => {
