@@ -565,9 +565,48 @@ export async function handleProductChatRequest(
   }
 }
 
+export async function handleChatAccessRequest(
+  request: Request,
+  authenticateSession: (request: Request) => Promise<{ userId: string } | null> =
+    authenticateClerkSessionRequest,
+): Promise<Response> {
+  const headers = { "cache-control": "no-store" };
+  if (request.headers.has("x-product-id") || request.headers.has("x-product-secret") ||
+      request.headers.has("x-manager-user-id")) {
+    return Response.json(
+      { error: "Product and Manager headers are not allowed", code: "mixed_auth" },
+      { status: 400, headers },
+    );
+  }
+  if (request.body !== null) {
+    return Response.json({ error: "Request body is not allowed" }, { status: 400, headers });
+  }
+
+  let session: { userId: string } | null;
+  try {
+    session = await authenticateSession(request);
+  } catch {
+    return Response.json({ error: "Authentication required", code: "signed_out" }, { status: 401, headers });
+  }
+  if (!session) {
+    return Response.json({ error: "Authentication required", code: "signed_out" }, { status: 401, headers });
+  }
+
+  const rateLimit = checkChatRateLimit(session.userId);
+  if (!rateLimit.allowed) {
+    return Response.json({ error: "Too many chat requests", code: "rate_limited" }, {
+      status: 429, headers: { ...headers, "Retry-After": String(rateLimit.retryAfterSeconds) },
+    });
+  }
+  const billing = await resolveChatBillingAccount(session.userId);
+  if (!billing.ok) return Response.json(billing.body, { status: billing.status, headers });
+  return Response.json({ access: "ok" }, { status: 200, headers });
+}
+
 const app = new Hono<PlatformVariables>()
   .use("/generate", billingMiddleware)
   .use("/health", billingMiddleware)
+  .get("/chat/access", (c) => handleChatAccessRequest(c.req.raw))
   .post("/chat", async (c) => {
     const chatAuth = await authenticatePlatformChatRequest(c.req.raw);
     if (chatAuth.kind === "error") return chatAuth.response;
