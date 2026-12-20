@@ -28,6 +28,9 @@ import {
 import { checkChatRateLimit } from "../lib/chat-rate-limit";
 import { prepareStreamWithFailover } from "../lib/stream-failover";
 import { MODEL_CREDIT_COST } from "../lib/pricing";
+import { authenticateProductChatRequest } from "../lib/product-chat-auth";
+import { acquireProductChatSlot } from "../lib/product-chat-rate-limit";
+import { resolveProductChatBillingAccount } from "../lib/product-chat-billing";
 
 const PLATFORM_DEFAULT_MODEL = "gemini-2.5-flash-lite";
 const DEFAULT_TOKENS = 2_048;
@@ -188,26 +191,167 @@ const generateSchema = z.object({
   requestId: z.string().optional(),
 });
 
+type ProductChatBody = {
+  conversationId: string;
+  messageId: string;
+  messages: { role: "user" | "assistant"; content: string }[];
+  model?: string;
+  maxOutputTokens?: number;
+};
+
+export type ProductChatPreparation =
+  | { kind: "error"; response: Response }
+  | {
+      kind: "ready";
+      ownerUserId: string;
+      productId: "maxnovate";
+      body: ProductChatBody;
+      modelId: SupportedChatModelId;
+      models: ResolvedModel[];
+      maxOutputTokens: number;
+      estimatedInputTokens: number;
+      estimatedCredits: number;
+      releaseSlot: () => void;
+    };
+
+type PlatformChatAuthentication =
+  | { kind: "error"; response: Response }
+  | { kind: "clerk"; clerkUserId: string }
+  | { kind: "product"; productId: "maxnovate" };
+
+export async function authenticatePlatformChatRequest(
+  request: Request,
+  authenticateSession: (request: Request) => Promise<{ userId: string } | null> =
+    authenticateClerkSessionRequest,
+): Promise<PlatformChatAuthentication> {
+  const productAuth = authenticateProductChatRequest(request);
+  if (productAuth.kind !== "none") {
+    if (request.headers.has("authorization") || request.headers.has("cookie")) {
+      try {
+        if (await authenticateSession(request)) {
+          return { kind: "error", response: Response.json(
+            { error: "Product headers are not allowed with a Clerk session", code: "mixed_auth" },
+            { status: 400 },
+          ) };
+        }
+      } catch {
+        return { kind: "error", response: Response.json(
+          { error: "Authentication required", code: "invalid_product_auth" }, { status: 401 },
+        ) };
+      }
+    }
+    if (productAuth.kind === "invalid") {
+      return { kind: "error", response: Response.json(
+        { error: "Authentication required", code: "invalid_product_auth" }, { status: 401 },
+      ) };
+    }
+    return { kind: "product", productId: productAuth.product };
+  }
+
+  let session: { userId: string } | null;
+  try {
+    session = await authenticateSession(request);
+  } catch {
+    return { kind: "error", response: Response.json(
+      { error: "Authentication required", code: "signed_out" }, { status: 401 },
+    ) };
+  }
+  if (!session) {
+    return { kind: "error", response: Response.json(
+      { error: "Authentication required", code: "signed_out" }, { status: 401 },
+    ) };
+  }
+  if (request.headers.has("x-manager-user-id")) {
+    return { kind: "error", response: Response.json(
+      { error: "Manager user ID is not allowed with a Clerk session", code: "mixed_auth" },
+      { status: 400 },
+    ) };
+  }
+  return { kind: "clerk", clerkUserId: session.userId };
+}
+
+export async function prepareProductChatRequest(
+  request: Request,
+  productId: "maxnovate",
+): Promise<ProductChatPreparation> {
+  const ownerUserId = request.headers.get("x-manager-user-id");
+  if (!ownerUserId || !z.string().uuid().safeParse(ownerUserId).success) {
+    return { kind: "error", response: Response.json(
+      { error: "A valid Manager user ID is required", code: "invalid_manager_user_id" },
+      { status: 400 },
+    ) };
+  }
+  const slot = acquireProductChatSlot(productId, ownerUserId);
+  if (!slot.allowed) {
+    return { kind: "error", response: Response.json(
+      { error: "Too many chat requests", code: "rate_limited" },
+      { status: 429, headers: { "Retry-After": String(slot.retryAfterSeconds) } },
+    ) };
+  }
+
+  let keepSlot = false;
+  try {
+    let raw: unknown;
+    try {
+      raw = await request.json();
+    } catch {
+      return { kind: "error", response: Response.json(
+        { error: "Request body must be valid JSON" }, { status: 400 },
+      ) };
+    }
+    const parsed = platformChatSchema.safeParse(raw);
+    if (!parsed.success) {
+      return { kind: "error", response: Response.json({
+        error: "Invalid request body",
+        details: parsed.error.issues.map((issue) => ({
+          path: issue.path.join("."), message: issue.message,
+        })),
+      }, { status: 400 }) };
+    }
+
+    const billing = await resolveProductChatBillingAccount(ownerUserId);
+    if (!billing.ok) {
+      return { kind: "error", response: Response.json(billing.body, { status: billing.status }) };
+    }
+    const body = parsed.data;
+    const modelId = body.model && isSupportedChatModel(body.model) ? body.model : getDefaultModel();
+    const maxOutputTokens = body.maxOutputTokens ?? DEFAULT_TOKENS;
+    const models = getFailoverModels(modelId);
+    const estimatedInputTokens = Math.ceil(body.messages.reduce(
+      (total, message) => total + message.content.length, 0,
+    ) / 3);
+    const estimatedCredits = Math.max(1, Math.ceil((estimatedInputTokens + maxOutputTokens) / 1_000) *
+      Math.max(...models.map((model) => MODEL_CREDIT_COST[model.modelId])));
+    if (billing.balance < estimatedCredits) {
+      return { kind: "error", response: Response.json({
+        error: "Insufficient credits", code: "insufficient_credit", reason: "insufficient_credit",
+        balance: billing.balance, required: estimatedCredits,
+      }, { status: 402 }) };
+    }
+
+    keepSlot = true;
+    return {
+      kind: "ready", ownerUserId: billing.userId, productId, body, modelId, models,
+      maxOutputTokens, estimatedInputTokens, estimatedCredits, releaseSlot: slot.release,
+    };
+  } finally {
+    if (!keepSlot) slot.release();
+  }
+}
+
 const app = new Hono<PlatformVariables>()
   .use("/generate", billingMiddleware)
   .use("/health", billingMiddleware)
   .post("/chat", async (c) => {
-    let clerkUserId: string | null = null;
-    try {
-      clerkUserId =
-        (await authenticateClerkSessionRequest(c.req.raw))?.userId ?? null;
-    } catch {
-      return c.json(
-        { error: "Authentication required", code: "signed_out" },
-        401,
-      );
+    const chatAuth = await authenticatePlatformChatRequest(c.req.raw);
+    if (chatAuth.kind === "error") return chatAuth.response;
+    if (chatAuth.kind === "product") {
+      const preparation = await prepareProductChatRequest(c.req.raw, chatAuth.productId);
+      if (preparation.kind === "error") return preparation.response;
+      preparation.releaseSlot();
+      return c.json({ error: "Product chat is not yet available", code: "product_chat_unavailable" }, 503);
     }
-    if (!clerkUserId) {
-      return c.json(
-        { error: "Authentication required", code: "signed_out" },
-        401,
-      );
-    }
+    const clerkUserId = chatAuth.clerkUserId;
 
     let raw: unknown;
     try {
