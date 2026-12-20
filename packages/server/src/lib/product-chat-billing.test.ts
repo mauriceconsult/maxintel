@@ -212,16 +212,23 @@ describe("product chat preparation", () => {
     }
   });
 
-  it("releases a prepared slot while product streaming is unavailable", async () => {
+  it("releases a prepared slot when reservation fails", async () => {
     const owner = crypto.randomUUID();
-    const calls = configureManager(() => Response.json({ userId: owner, subscriptionActive: true, balance: 1000 }));
+    let count = 0;
+    const calls = configureManager(() => {
+      count += 1;
+      return count % 2 === 1
+        ? Response.json({ userId: owner, subscriptionActive: true, balance: 1000 })
+        : Response.json({ error: "unavailable" }, { status: 503 });
+    });
     for (let attempt = 0; attempt < 4; attempt++) {
       const response = await postProduct(owner);
       expect(response.status).toBe(503);
-      expect(await response.json()).toEqual({ error: "Product chat is not yet available", code: "product_chat_unavailable" });
+      expect(await response.json()).toEqual({ error: "Billing service is unavailable", code: "manager_unavailable" });
     }
-    expect(calls).toHaveLength(4);
-    expect(calls.every((call) => call.method === "GET" && call.url.endsWith("/identity"))).toBe(true);
+    expect(calls).toHaveLength(8);
+    expect(calls.filter((call) => call.method === "GET").length).toBe(4);
+    expect(calls.filter((call) => call.method === "POST").length).toBe(4);
   });
 
   it("rejects saturated owners with Retry-After without contacting Manager", async () => {

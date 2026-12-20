@@ -24,13 +24,19 @@ import {
   finalizeChatCredits,
   reserveChatCredits,
   resolveChatBillingAccount,
+  resolveChatTokenUsage,
 } from "../lib/manager-chat-billing";
 import { checkChatRateLimit } from "../lib/chat-rate-limit";
 import { prepareStreamWithFailover } from "../lib/stream-failover";
 import { MODEL_CREDIT_COST } from "../lib/pricing";
 import { authenticateProductChatRequest } from "../lib/product-chat-auth";
 import { acquireProductChatSlot } from "../lib/product-chat-rate-limit";
-import { resolveProductChatBillingAccount } from "../lib/product-chat-billing";
+import {
+  finalizeProductChatCredits,
+  reserveProductChatCredits,
+  resolveProductChatBillingAccount,
+  resolveSettlement,
+} from "../lib/product-chat-billing";
 
 const PLATFORM_DEFAULT_MODEL = "gemini-2.5-flash-lite";
 const DEFAULT_TOKENS = 2_048;
@@ -144,12 +150,25 @@ export function managerErrorResponse(error: unknown) {
   );
 }
 
-async function prepareStream(input: {
+type ProductUsage = { inputTokens?: number; outputTokens?: number };
+type StreamInput = {
   models: ResolvedModel[];
   messages: { role: "user" | "assistant"; content: string }[];
   maxOutputTokens: number;
   signal: AbortSignal;
-}) {
+  safeLogging?: boolean;
+};
+type StreamPreparation = {
+  resolved: ResolvedModel;
+  result: {
+    totalUsage: Awaited<ReturnType<typeof streamText>>["totalUsage"];
+    steps: PromiseLike<readonly { usage: ProductUsage }[]>;
+  };
+  iterator: AsyncIterator<string>;
+  firstText: string;
+};
+
+async function prepareStream(input: StreamInput): Promise<StreamPreparation> {
   const prepared = await prepareStreamWithFailover(
     input.models,
     (resolved) => {
@@ -167,7 +186,7 @@ async function prepareStream(input: {
       console.warn("[platform/chat] Provider failed before first token", {
         provider: resolved.provider,
         model: resolved.modelId,
-        error,
+        ...(input.safeLogging ? {} : { error }),
       }),
   );
 
@@ -339,6 +358,213 @@ export async function prepareProductChatRequest(
   }
 }
 
+type ProductPreparedStream = {
+  resolved: Pick<ResolvedModel, "modelId" | "provider">;
+  result: {
+    totalUsage: PromiseLike<ProductUsage>;
+    steps: PromiseLike<readonly { usage: ProductUsage }[]>;
+  };
+  iterator: AsyncIterator<string>;
+  firstText: string;
+};
+type ProductPrepareStream = (input: StreamInput) => Promise<ProductPreparedStream>;
+
+function hasReportedUsage(usage: ProductUsage | undefined): usage is ProductUsage & { inputTokens: number; outputTokens: number } {
+  return usage !== undefined && typeof usage.inputTokens === "number" &&
+    typeof usage.outputTokens === "number";
+}
+
+async function availableUsage<T>(value: PromiseLike<T>, signal: AbortSignal, interrupted: boolean): Promise<T | undefined> {
+  const promise = Promise.resolve(value);
+  if (interrupted || signal.aborted) return Promise.race([promise, Promise.resolve(undefined)]);
+  return new Promise<T | undefined>((resolve, reject) => {
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (result) => { signal.removeEventListener("abort", onAbort); resolve(result); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+    if (signal.aborted) onAbort();
+  });
+}
+
+export async function handleProductChatRequest(
+  request: Request,
+  preparation: Extract<ProductChatPreparation, { kind: "ready" }>,
+  prepare: ProductPrepareStream = prepareStream,
+): Promise<Response> {
+  const { ownerUserId, productId, body, models, maxOutputTokens, estimatedInputTokens, estimatedCredits, releaseSlot } = preparation;
+  const identity = { product: productId, ownerId: ownerUserId, conversationId: body.conversationId, messageId: body.messageId };
+  let streamOwnsSlot = false;
+  try {
+    let reservation: CreditReservation;
+    try {
+      reservation = await reserveProductChatCredits({ ...identity, amount: estimatedCredits });
+    } catch (error) {
+      if (error instanceof ManagerApiError && error.code === "INSUFFICIENT_CREDIT") {
+        return Response.json({ error: "Insufficient credits", code: "insufficient_credit", reason: "insufficient_credit" }, { status: 402 });
+      }
+      if (error instanceof ManagerApiError && error.status === 409) {
+        return Response.json({ error: "Reservation conflict", code: "reservation_conflict" }, { status: 409 });
+      }
+      console.error("[product-chat] Manager reservation failed");
+      return Response.json({ error: "Billing service is unavailable", code: "manager_unavailable" }, { status: 503 });
+    }
+    if (reservation.replayed !== false || reservation.status !== "reserved") {
+      return Response.json({ error: "Reservation already exists", code: "reservation_conflict" }, { status: 409 });
+    }
+
+    const streamController = new AbortController();
+    let disconnected = false;
+    let abortFinalizer: (() => void) | undefined;
+    const abortFromRequest = () => {
+      disconnected = true;
+      streamController.abort(request.signal.reason);
+    };
+    streamController.signal.addEventListener("abort", () => abortFinalizer?.(), { once: true });
+    if (request.signal.aborted) abortFromRequest();
+    else request.signal.addEventListener("abort", abortFromRequest, { once: true });
+    const timeout = setTimeout(() => streamController.abort(new Error("Chat stream timed out")), CHAT_STREAM_TIMEOUT_MS);
+
+    let active: ProductPreparedStream;
+    try {
+      active = await prepare({ models, messages: body.messages, maxOutputTokens, signal: streamController.signal, safeLogging: true });
+    } catch {
+      clearTimeout(timeout);
+      request.signal.removeEventListener("abort", abortFromRequest);
+      await finalizeProductChatCredits({
+        ...identity, reservationId: reservation.reservationId,
+        amount: 0, outputProduced: false, usageBasis: "estimated",
+      });
+      console.error("[product-chat] All providers failed before first token");
+      return Response.json({ error: "All chat providers failed", code: "provider_error" }, { status: 502 });
+    }
+
+    let outputText = "";
+    let interrupted = false;
+    let finalizePromise: Promise<boolean> | undefined;
+    const finalize = () => {
+      if (finalizePromise) return finalizePromise;
+      finalizePromise = Promise.resolve().then(async () => {
+        try {
+          let usage: ProductUsage | undefined;
+          if (outputText.length > 0) {
+            try {
+              usage = await availableUsage(active.result.totalUsage, streamController.signal, interrupted);
+            } catch {
+              console.warn("[product-chat] Provider usage unavailable");
+            }
+            if (!hasReportedUsage(usage)) {
+              try {
+                const steps = await availableUsage(active.result.steps, streamController.signal, interrupted);
+                if (steps && steps.length > 0) {
+                  let stepInputTokens = 0;
+                  let stepOutputTokens = 0;
+                  let complete = true;
+                  for (const step of steps) {
+                    if (typeof step.usage.inputTokens !== "number" || typeof step.usage.outputTokens !== "number") {
+                      complete = false;
+                      break;
+                    }
+                    stepInputTokens += step.usage.inputTokens;
+                    stepOutputTokens += step.usage.outputTokens;
+                  }
+                  if (complete) {
+                    usage = {
+                      inputTokens: typeof usage?.inputTokens === "number" ? usage.inputTokens : stepInputTokens,
+                      outputTokens: typeof usage?.outputTokens === "number" ? usage.outputTokens : stepOutputTokens,
+                    };
+                  }
+                }
+              } catch {
+                console.warn("[product-chat] Completed-step usage unavailable");
+              }
+            }
+          }
+          const settlement = resolveSettlement({
+            ...identity, usage, outputText, estimatedInputTokens,
+            modelId: active.resolved.modelId, reserved: reservation.amount,
+          });
+          if (outputText.length > 0 && settlement.basis === "estimated") {
+            console.warn("[product-chat] Using estimated provider usage");
+          }
+          return await finalizeProductChatCredits({
+            ...identity, reservationId: reservation.reservationId,
+            amount: settlement.amount, outputProduced: outputText.length > 0, usageBasis: settlement.basis,
+          });
+        } finally {
+          clearTimeout(timeout);
+          request.signal.removeEventListener("abort", abortFromRequest);
+          releaseSlot();
+        }
+      });
+      return finalizePromise;
+    };
+    abortFinalizer = () => { void finalize().catch(() => console.error("[product-chat] Reservation finalization crashed")); };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        void (async () => {
+          try {
+            if (streamController.signal.aborted) {
+              await finalize();
+              if (!disconnected) controller.enqueue(sseEvent("error", { error: "Chat stream aborted" }));
+              controller.close();
+              return;
+            }
+            controller.enqueue(sseEvent("start", {
+              conversationId: body.conversationId, messageId: body.messageId,
+              model: active.resolved.modelId, provider: active.resolved.provider,
+            }));
+            controller.enqueue(sseEvent("token", { delta: active.firstText }));
+            outputText += active.firstText;
+            for (;;) {
+              const next = await active.iterator.next();
+              if (next.done || streamController.signal.aborted) break;
+              if (!next.value) continue;
+              controller.enqueue(sseEvent("token", { delta: next.value }));
+              outputText += next.value;
+            }
+            const finalized = await finalize();
+            if (!disconnected) {
+              controller.enqueue(finalized
+                ? sseEvent("done", { model: active.resolved.modelId, provider: active.resolved.provider })
+                : sseEvent("error", { error: "Billing finalization failed" }));
+              controller.close();
+            }
+          } catch {
+            interrupted = true;
+            console.error("[product-chat] Stream failed");
+            await finalize();
+            if (!disconnected) {
+              try {
+                controller.enqueue(sseEvent("error", { error: "Chat stream failed" }));
+                controller.close();
+              } catch {
+                console.warn("[product-chat] Client stream already closed");
+              }
+            }
+          }
+        })();
+      },
+      async cancel() {
+        disconnected = true;
+        streamController.abort(new Error("Client disconnected"));
+        await finalize();
+      },
+    });
+    streamOwnsSlot = true;
+    return new Response(stream, { headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    } });
+  } finally {
+    if (!streamOwnsSlot) releaseSlot();
+  }
+}
+
 const app = new Hono<PlatformVariables>()
   .use("/generate", billingMiddleware)
   .use("/health", billingMiddleware)
@@ -348,8 +574,7 @@ const app = new Hono<PlatformVariables>()
     if (chatAuth.kind === "product") {
       const preparation = await prepareProductChatRequest(c.req.raw, chatAuth.productId);
       if (preparation.kind === "error") return preparation.response;
-      preparation.releaseSlot();
-      return c.json({ error: "Product chat is not yet available", code: "product_chat_unavailable" }, 503);
+      return handleProductChatRequest(c.req.raw, preparation);
     }
     const clerkUserId = chatAuth.clerkUserId;
 
@@ -489,19 +714,14 @@ const app = new Hono<PlatformVariables>()
         } catch {
           usage = null;
         }
+        const tokenUsage = resolveChatTokenUsage({ usage, outputText, estimatedInputTokens });
         await finalizeChatCredits({
           managerUserId: billing.userId,
           reservationId: reservation.reservationId,
           conversationId: body.conversationId,
           messageId: body.messageId,
           modelId: active.resolved.modelId,
-          inputTokens: usage?.inputTokens ?? estimatedInputTokens,
-          outputTokens: Math.max(
-            usage?.outputTokens ?? 0,
-            outputText.length > 0
-              ? Math.max(1, Math.ceil(outputText.length / 3))
-              : 0,
-          ),
+          ...tokenUsage,
           metadata: {
             model: active.resolved.modelId,
             provider: active.resolved.provider,

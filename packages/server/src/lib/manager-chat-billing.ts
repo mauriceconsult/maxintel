@@ -80,6 +80,23 @@ export function makeChatIdempotencyKey(
   return `mx-${digest}`;
 }
 
+export function resolveChatTokenUsage(input: {
+  usage?: { inputTokens?: number; outputTokens?: number } | null;
+  outputText: string;
+  estimatedInputTokens: number;
+}): { inputTokens: number; outputTokens: number } {
+  const reportedOutput = input.usage?.outputTokens;
+  return {
+    inputTokens: input.usage?.inputTokens ?? input.estimatedInputTokens,
+    outputTokens: Math.max(
+      reportedOutput === undefined ? 0 : reportedOutput,
+      input.outputText.length > 0
+        ? Math.max(1, Math.ceil(input.outputText.length / 3))
+        : 0,
+    ),
+  };
+}
+
 export function estimateChatCredits(
   estimatedTokens: number,
   modelId: SupportedChatModelId,

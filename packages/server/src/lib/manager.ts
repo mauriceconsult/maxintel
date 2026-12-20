@@ -22,7 +22,7 @@ export type CreditSettlement = {
 };
 
 export class ManagerUnavailableError extends Error {
-  constructor(message = "Manager is unavailable") {
+  constructor(message = "Manager is unavailable", readonly retryable = false) {
     super(message);
     this.name = "ManagerUnavailableError";
   }
@@ -58,18 +58,18 @@ async function managerRequest<T>(path: string, body: unknown): Promise<T> {
       body: JSON.stringify(body),
     });
   } catch {
-    throw new ManagerUnavailableError();
+    throw new ManagerUnavailableError("Manager is unavailable", true);
   }
 
   let payload: unknown;
   try {
     payload = await response.json();
   } catch {
-    throw new ManagerUnavailableError("Manager returned an invalid response");
+    throw new ManagerUnavailableError("Manager returned an invalid response", response.status >= 500);
   }
 
   if (response.status === 401 || response.status >= 500) {
-    throw new ManagerUnavailableError();
+    throw new ManagerUnavailableError("Manager is unavailable", response.status >= 500);
   }
 
   if (!response.ok) {

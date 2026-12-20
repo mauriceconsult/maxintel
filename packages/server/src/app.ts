@@ -47,7 +47,9 @@ app.onError((error, c) => {
     return c.json({ error: error.message || "Request failed" }, error.status);
   }
 
-  Sentry.captureException(error, {
+  const productChat = c.req.path === "/platform/chat" &&
+    (c.req.raw.headers.has("x-product-id") || c.req.raw.headers.has("x-product-secret"));
+  Sentry.captureException(productChat ? new Error("Product chat request failed") : error, {
     extra: {
       path: c.req.path,
       method: c.req.method,
