@@ -32,6 +32,109 @@ The API listens on `http://localhost:3000`. To run the CLI in another
 terminal, use `bun run dev:cli`. For a production-shaped build, run
 `bun run build`; the server bundle is written to `packages/server/dist`.
 
+## Maxnovate product chat
+
+`POST /platform/chat` supports server-to-server calls from Maxnovate. Configure
+`MAXNOVATE_PRODUCT_CHAT_SECRET`, `MANAGER_URL`, and `MANAGER_INTERNAL_SECRET`
+on Maxintel; configure the matching product secret only on the Maxnovate
+backend. Never put either secret in a browser, logs, or source control. The
+product backend sends `Content-Type: application/json` and these headers:
+
+- `x-product-id: maxnovate`
+- `x-product-secret`: Maxnovate's dedicated server-only secret
+- `x-manager-user-id`: the billing owner's Manager user UUID
+
+The secret authenticates the product backend, not the owner's entitlement.
+Maxnovate must authenticate and authorize the caller and derive the owner UUID
+on its backend, never accept it as trusted client input. A leaked product
+secret can bill any Manager UUID. Maxintel validates the UUID and uses
+`GET /api/apps/maxintel/users/{userId}/identity` with the server-only
+`MANAGER_INTERNAL_SECRET` in `x-api-key` to check subscription and balance.
+Only Manager's explicit `USER_NOT_FOUND` becomes Maxintel's lowercase
+`user_not_found`; Maxnovate should map that code to `owner_not_found` and
+rename its guard code accordingly.
+
+The JSON body has nonempty `conversationId` and `messageId` strings (each at
+most 200 characters), `messages` (1-40 objects with `role` of `user` or
+`assistant` and string `content`), and optional `model` and `maxOutputTokens`.
+The final message must be from the user; each content is at most 20,000
+characters, total content is at most 100,000 characters, and
+`maxOutputTokens` is a positive integer no greater than 4,096. Use distinct
+conversation/message IDs for distinct requests; they scope reservation
+idempotency.
+
+Before streaming, product requests can return these JSON responses (additional
+`balance` and `required` are numbers only when supplied):
+
+| Status | Body |
+| --- | --- |
+| 400 | `{"error":"A valid Manager user ID is required","code":"invalid_manager_user_id"}` |
+| 400 | `{"error":"Request body must be valid JSON"}` |
+| 400 | `{"error":"Invalid request body","details":[{"path":"...","message":"..."}]}` (details vary by validation error) |
+| 400 | `{"error":"Product headers are not allowed with a Clerk session","code":"mixed_auth"}` |
+| 400 | `{"error":"Manager user ID is not allowed with a Clerk session","code":"mixed_auth"}` |
+| 401 | `{"error":"Authentication required","code":"invalid_product_auth"}` for unknown product, missing product credential, or incorrect product secret |
+| 401 | `{"error":"Authentication required","code":"signed_out"}` when no product headers or valid Clerk session are supplied |
+| 402 | `{"error":"An active Maxintel subscription is required","code":"billing_required","reason":"billing_required"}` |
+| 402 | `{"error":"Insufficient credits","code":"insufficient_credit","reason":"insufficient_credit"}`; the pre-check may add `balance` and `required` |
+| 404 | `{"error":"User not found","code":"user_not_found"}` |
+| 409 | `{"error":"Reservation conflict","code":"reservation_conflict"}` or `{"error":"Reservation already exists","code":"reservation_conflict"}` |
+| 429 | `{"error":"Too many chat requests","code":"rate_limited"}` with `Retry-After` seconds |
+| 502 | `{"error":"All chat providers failed","code":"provider_error"}` |
+| 503 | `{"error":"Billing service is unavailable","code":"manager_unavailable"}` |
+
+Both 402 variants are returned before streaming begins. A successful response
+is `text/event-stream`: `start` supplies `conversationId`, `messageId`,
+`model`, and `provider`; `token` supplies `delta`; `done` supplies `model`
+and `provider`. After streaming starts, failures use an `error` event rather
+than an HTTP error status. Do not mix product credentials or the owner header
+with a Clerk session.
+
+Limits are provisional and in memory per instance: 60 requests per minute per
+product and owner, and three concurrent streams per owner across products.
+They reset on restart, are not coordinated across instances, and are shared
+among members of an organization using the same billing owner. A DB-backed
+limiter and migration require a separate follow-up.
+
+Requests reserve credits against the owner. Zero output releases the
+reservation; normal completion or partial output after abort/error settles it.
+The Manager settlement metadata attributes the product and `usage_basis`
+(`reported` when both provider token counts are available, otherwise
+`estimated`). Missing counts use the same character-based estimates as Clerk;
+product charges alone are capped at the reserved amount. Aborting after output
+can therefore charge the owner a reported or estimated amount. Settle and
+release retry transient failures with the same idempotency key; failed settle
+is never replaced by release. Reservations request expiry within 600 seconds:
+a crash or outage may cause a temporary hold, and a partial charge can be lost
+if the process crashes before settlement because expiry releases without
+charging. Durable reconciliation via an outbox and retry worker requires
+separate approval. Cancellation is tested with mocks; verify cancellation
+propagation to a real provider once on staging.
+
+Sentry removes `x-product-secret`, `x-api-key`, and `authorization` from
+request headers on error and transaction events sent through the configured
+Sentry client only; this is not a guarantee about other clients or systems.
+
+### Clerk-only access check
+
+`GET /platform/chat/access` is a new, separate contract for a Clerk session.
+It resolves only the signed-in Clerk subject and returns exactly
+`{"access":"ok"}` with status 200 for a linked, active subscription, including
+when balance is zero. It does not determine `insufficient_credit`; that is
+known only when a chat request is priced and reserved. It returns no user ID,
+balance, email, expiry, or organization information. Query parameters are
+ignored; request bodies and `x-product-id`, `x-product-secret`, or
+`x-manager-user-id` headers are rejected. Responses use `Cache-Control:
+no-store`; the endpoint shares the existing Clerk chat limiter.
+
+| Status | Body |
+| --- | --- |
+| 400 | `{"error":"Product and Manager headers are not allowed","code":"mixed_auth"}` or `{"error":"Request body is not allowed"}` |
+| 401 | `{"error":"Authentication required","code":"signed_out"}` |
+| 402 | `{"error":"Link your Maxintel account to continue","code":"not_linked","reason":"not_linked"}` or `{"error":"An active Maxintel subscription is required","code":"billing_required","reason":"billing_required"}` |
+| 429 | `{"error":"Too many chat requests","code":"rate_limited"}` with `Retry-After` seconds |
+| 503 | `{"error":"Billing service is unavailable","code":"manager_unavailable"}` |
+
 ## Vercel deployment
 
 Create a Vercel project rooted at the repository root. The included
