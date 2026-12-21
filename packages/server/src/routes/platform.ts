@@ -29,7 +29,7 @@ import {
 import { checkChatRateLimit } from "../lib/chat-rate-limit";
 import { prepareStreamWithFailover } from "../lib/stream-failover";
 import { MODEL_CREDIT_COST } from "../lib/pricing";
-import { authenticateProductChatRequest } from "../lib/product-chat-auth";
+import { authenticateProductChatRequest, type ProductChatProduct } from "../lib/product-chat-auth";
 import { acquireProductChatSlot } from "../lib/product-chat-rate-limit";
 import {
   finalizeProductChatCredits,
@@ -223,7 +223,7 @@ export type ProductChatPreparation =
   | {
       kind: "ready";
       ownerUserId: string;
-      productId: "maxnovate";
+      productId: ProductChatProduct;
       body: ProductChatBody;
       modelId: SupportedChatModelId;
       models: ResolvedModel[];
@@ -236,7 +236,7 @@ export type ProductChatPreparation =
 type PlatformChatAuthentication =
   | { kind: "error"; response: Response }
   | { kind: "clerk"; clerkUserId: string }
-  | { kind: "product"; productId: "maxnovate" };
+  | { kind: "product"; productId: ProductChatProduct };
 
 export async function authenticatePlatformChatRequest(
   request: Request,
@@ -291,7 +291,7 @@ export async function authenticatePlatformChatRequest(
 
 export async function prepareProductChatRequest(
   request: Request,
-  productId: "maxnovate",
+  productId: ProductChatProduct,
 ): Promise<ProductChatPreparation> {
   const ownerUserId = request.headers.get("x-manager-user-id");
   if (!ownerUserId || !z.string().uuid().safeParse(ownerUserId).success) {

@@ -1,17 +1,24 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
+export type ProductChatProduct = "maxnovate" | "studio";
+
 export type ProductChatAuth =
   | { kind: "none" }
   | { kind: "invalid" }
-  | { kind: "authenticated"; product: "maxnovate" };
+  | { kind: "authenticated"; product: ProductChatProduct };
 
 export function authenticateProductChatRequest(request: Request): ProductChatAuth {
   const product = request.headers.get("x-product-id");
   const supplied = request.headers.get("x-product-secret");
   if (product === null && supplied === null) return { kind: "none" };
 
-  const expected = process.env.MAXNOVATE_PRODUCT_CHAT_SECRET;
-  if (product !== "maxnovate" || !supplied || !expected) {
+  if (product !== "maxnovate" && product !== "studio") {
+    return { kind: "invalid" };
+  }
+  const expected = product === "maxnovate"
+    ? process.env.MAXNOVATE_PRODUCT_CHAT_SECRET
+    : process.env.STUDIO_PRODUCT_CHAT_SECRET;
+  if (!supplied || !expected) {
     return { kind: "invalid" };
   }
   const suppliedHash = createHash("sha256").update(supplied, "utf8").digest();
@@ -19,5 +26,5 @@ export function authenticateProductChatRequest(request: Request): ProductChatAut
   if (!timingSafeEqual(suppliedHash, expectedHash)) {
     return { kind: "invalid" };
   }
-  return { kind: "authenticated", product: "maxnovate" };
+  return { kind: "authenticated", product };
 }

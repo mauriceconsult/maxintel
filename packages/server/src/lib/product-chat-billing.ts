@@ -11,11 +11,12 @@ import {
 } from "./manager";
 import { calculateCreditsUsed } from "./pricing";
 import { resolveChatTokenUsage } from "./manager-chat-billing";
+import type { ProductChatProduct } from "./product-chat-auth";
 
 export type ProductUsageBasis = "reported" | "estimated";
 
 type ProductRequest = {
-  product: "maxnovate";
+  product: ProductChatProduct;
   ownerId: string;
   conversationId: string;
   messageId: string;
@@ -54,7 +55,7 @@ export function resolveSettlement(input: {
   estimatedInputTokens: number;
   modelId: SupportedChatModelId;
   reserved: number;
-  product: "maxnovate";
+  product: ProductChatProduct;
   ownerId: string;
 }): { amount: number; basis: ProductUsageBasis } {
   const basis: ProductUsageBasis = typeof input.usage?.inputTokens === "number" &&
@@ -89,7 +90,7 @@ export async function reserveProductChatCredits(input: ProductRequest & { amount
 
 type FinalizationFailure = {
   reservationId: string;
-  product: "maxnovate";
+  product: ProductChatProduct;
   ownerId: string;
   action: "settle" | "release";
   amount: number;

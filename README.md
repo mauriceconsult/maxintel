@@ -32,7 +32,29 @@ The API listens on `http://localhost:3000`. To run the CLI in another
 terminal, use `bun run dev:cli`. For a production-shaped build, run
 `bun run build`; the server bundle is written to `packages/server/dist`.
 
-## Maxnovate product chat
+## Server tests
+
+The server suite can run without real Clerk credentials or network access.
+Use a process-local, synthetic `CLERK_SECRET_KEY` shaped as
+`sk_test_<non-secret-placeholder>` and `CLERK_PUBLISHABLE_KEY` shaped as
+`pk_test_<base64>`, where the base64 encodes a made-up host ending in `$`.
+Set `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` to the same synthetic publishable
+key and `DATABASE_URL` to the synthetic
+`postgresql://test:test@127.0.0.1:1/test`. Set these variables only in the
+test process and do not write their values to any file. Run
+`bun test --preload <offline-network-blocker.mjs> packages/server/src` with
+an existing offline preload that rejects unmocked fetch, Node socket, HTTP, and
+HTTPS connections; tests install their own mocks where needed. No database or
+network connection is required. Clear the process environment after the command.
+The pristine product-chat-maxnovate baseline passed all 61 server tests with
+this approach.
+
+## Maxnovate and Studio product chat
+
+`POST /platform/chat` supports server-to-server calls from Maxnovate and
+Studio. Set `STUDIO_PRODUCT_CHAT_SECRET` to a separate Studio-only secret and
+use `x-product-id: studio` for Studio requests. Never reuse product secrets.
+The Maxnovate contract below remains unchanged.
 
 `POST /platform/chat` supports server-to-server calls from Maxnovate. Configure
 `MAXNOVATE_PRODUCT_CHAT_SECRET`, `MANAGER_URL`, and `MANAGER_INTERNAL_SECRET`
